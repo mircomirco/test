@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Merach Bike</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f4;--card:#fff;--fg:#17211d;--mut:#5b6963;--line:#d7dedb;--acc:#0b6b4f;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#101614;--card:#19211e;--fg:#e8efec;--mut:#9aaaa3;--line:#2d3934;--acc:#54cfa4;--on:#08241a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:20px 16px 48px}
+h1{font-size:1.4rem;margin:0}h2{font-size:1rem;margin:0 0 8px}
+#stato{color:var(--mut);margin:4px 0 16px}
+.riga{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{font:inherit;min-height:44px;padding:8px 16px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);cursor:pointer}
+button.p{background:var(--acc);color:var(--on);border-color:var(--acc);font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+#dati{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:18px 0}
+.d,section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.d span{color:var(--mut);font-size:.9rem}
+.d b{display:block;font-size:2.1rem;line-height:1.2;font-variant-numeric:tabular-nums}
+section{margin-top:12px}
+input[type=range]{flex:1;min-width:180px;height:44px;accent-color:var(--acc)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem;max-height:320px;overflow:auto;margin:10px 0 0}
+summary{cursor:pointer;font-weight:600}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Merach Bike</h1>
+<p id="stato" role="status">Pedala per attivare la bici, chiudi l'app Merach, poi premi Connetti.</p>
+<div class="riga">
+  <button id="connetti" class="p">Connetti</button>
+  <button id="disconnetti" disabled>Disconnetti</button>
+  <button id="csv" disabled>Scarica CSV</button>
+  <button id="azzera" disabled>Nuova sessione</button>
+</div>
+<div id="dati"></div>
+<section id="resistenza" hidden>
+  <h2>Resistenza: <span id="resVal"></span></h2>
+  <div class="riga"><input id="resIn" type="range" aria-label="Resistenza"><button id="resSet">Imposta</button></div>
+  <div id="resMsg" role="status"></div>
+</section>
+<section>
+  <details id="diag"><summary>Diagnostica</summary>
+  <div class="riga" style="margin-top:10px"><button id="copia">Copia</button></div>
+  <pre id="log"></pre></details>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const u16 = n => `0000${n.toString(16).padStart(4, '0')}-0000-1000-8000-00805f9b34fb`;
+const FTMS = u16(0x1826), CSC = u16(0x1816), CPS = u16(0x1818), HRS = u16(0x180d);
+// Il browser mostra solo i servizi dichiarati qui: dopo quelli standard,
+// alcuni UUID usati spesso da protocolli proprietari.
+const SERVIZI = [FTMS, CSC, CPS, HRS, ...[0x180a, 0x180f, 0xfff0, 0xffe0, 0xffe5, 0xfee0, 0xfee7, 0xff00, 0xffb0, 0xffc0, 0xfd00, 0xae00].map(u16),
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e', '49535343-fe7d-4ae5-8fa9-9fafd205e455'];
+const CAMPI = [
+  ['potenza', 'Potenza', 'W', 0], ['cadenza', 'Cadenza', 'rpm', 0], ['velocita', 'Velocità', 'km/h', 1],
+  ['distanza', 'Distanza', 'km', 2], ['calorie', 'Calorie', 'kcal', 0], ['battito', 'Battito', 'bpm', 0], ['livello', 'Resistenza', '', 1]];
+
+let device, control, controlloOk = false, stato = {}, ultimo = 0, campioni = [], salvato = true, inAttesa = null, visti = new Set();
+
+for (const [k, nome, unita] of [...CAMPI, ['tempo', 'Tempo registrato', '']]) {
+  const d = document.createElement('div'); d.className = 'd';
+  d.innerHTML = `<span>${nome}${unita ? ' (' + unita + ')' : ''}</span><b id="v-${k}">–</b>`;
+  $('dati').append(d);
+}
+const dico = t => { $('stato').textContent = t; };
+const log = t => { $('log').textContent += t + '\n'; };
+const hex = v => [...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)].map(b => b.toString(16).padStart(2, '0')).join(' ');
+const corto = u => /^0000....-0000-1000-8000-00805f9b34fb$/.test(u) ? '0x' + u.slice(4, 8) : u;
+
+// FTMS Indoor Bike Data (0x2AD2): i campi presenti dipendono dai flag.
+function leggiBike(v) {
+  const f = v.getUint16(0, true), r = {}; let i = 2;
+  const U16 = () => { const x = v.getUint16(i, true); i += 2; return x; };
+  const S16 = () => { const x = v.getInt16(i, true); i += 2; return x; };
+  const U8 = () => v.getUint8(i++);
+  if (!(f & 1)) r.velocita = U16() / 100;
+  if (f & 2) i += 2;
+  if (f & 4) r.cadenza = U16() / 2;
+  if (f & 8) i += 2;
+  if (f & 16) r.distanza = (U16() + U8() * 65536) / 1000;
+  if (f & 32) r.livello = S16();
+  if (f & 64) r.potenza = S16();
+  if (f & 128) i += 2;
+  if (f & 256) { const c = U16(); if (c !== 0xffff) r.calorie = c; i += 3; }
+  if (f & 512) { const b = U8(); if (b) r.battito = b; }
+  return r;
+}
+let giriPrec = null;
+function leggiCadenza(v) { // CSC Measurement (0x2A5B)
+  const f = v.getUint8(0); if (!(f & 2)) return {};
+  const i = f & 1 ? 7 : 1, g = v.getUint16(i, true), t = v.getUint16(i + 2, true), ora = Date.now();
+  const p = giriPrec;
+  if (!p) { giriPrec = { g, t, ora }; return {}; }
+  const dt = (t - p.t) & 0xffff;
+  if (!dt) return ora - p.ora > 3000 ? { cadenza: 0 } : {};
+  giriPrec = { g, t, ora };
+  return { cadenza: ((g - p.g) & 0xffff) * 60 * 1024 / dt };
+}
+const leggiBattito = v => ({ battito: v.getUint8(0) & 1 ? v.getUint16(1, true) : v.getUint8(1) });
+
+async function ascolta(servizio, uuid, leggi) {
+  try {
+    const c = await servizio.getCharacteristic(uuid);
+    c.addEventListener('characteristicvaluechanged', e => {
+      const v = e.target.value;
+      if (!visti.has(uuid)) { visti.add(uuid); log(`primo pacchetto ${corto(uuid)}: ${hex(v)}`); }
+      try { Object.assign(stato, leggi(v)); ultimo = Date.now(); mostra(); }
+      catch (err) { log(`pacchetto non valido ${corto(uuid)}: ${hex(v)}`); }
+    });
+    await c.startNotifications();
+    return true;
+  } catch (e) { log(`${corto(uuid)}: ${e.message}`); return false; }
+}
+function mostra() {
+  for (const [k, , , dec] of CAMPI)
+    $('v-' + k).textContent = stato[k] == null ? '–' : stato[k].toLocaleString('it-IT', { minimumFractionDigits: k === 'livello' ? 0 : dec, maximumFractionDigits: dec });
+}
+
+async function connetti() {
+  if (!navigator.bluetooth) return dico('Questo browser non supporta Web Bluetooth. Usa Chrome o Edge su PC, Mac o Android.');
+  $('connetti').disabled = true;
+  try {
+    dico('Scegli la bici dalla finestra del browser.');
+    const scelto = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVIZI });
+    if (device !== scelto) { device = scelto; device.addEventListener('gattserverdisconnected', scollegata); }
+    $('log').textContent = ''; visti.clear(); giriPrec = null; stato = {}; ultimo = 0; mostra();
+    dico('Collegamento in corso…');
+    const server = await device.gatt.connect();
+    $('disconnetti').disabled = false;
+    log(`Dispositivo: ${device.name || '(senza nome)'}`);
+    const servizi = await server.getPrimaryServices().catch(e => { if (e.name === 'NotFoundError') return []; throw e; });
+    for (const s of servizi) {
+      log(`Servizio ${corto(s.uuid)}`);
+      for (const c of await s.getCharacteristics().catch(() => []))
+        log(`   ${corto(c.uuid)}  ${['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(p => c.properties[p]).join(', ')}`);
+    }
+    const trova = u => servizi.find(s => s.uuid === u);
+    let ok = false;
+    const ftms = trova(FTMS), csc = trova(CSC), cps = trova(CPS), hrs = trova(HRS);
+    if (ftms) ok = await ascolta(ftms, u16(0x2ad2), leggiBike);
+    if (!ok) { // ripiego sui servizi standard per cadenza e potenza
+      if (csc) ok = await ascolta(csc, u16(0x2a5b), leggiCadenza);
+      if (cps) ok = await ascolta(cps, u16(0x2a63), v => ({ potenza: v.getInt16(2, true) })) || ok;
+    }
+    if (hrs) await ascolta(hrs, u16(0x2a37), leggiBattito);
+    if (ftms) await preparaResistenza(ftms);
+    if (!device.gatt.connected) return;
+    if (ok) dico(`Collegato a ${device.name || 'bici'}. Pedala per vedere i dati.`);
+    else { dico('Collegato, ma non trovo dati in formato standard. Copia la diagnostica qui sotto e inviala a Claude.'); $('diag').open = true; }
+  } catch (e) {
+    dico(e.name === 'NotFoundError' ? 'Nessun dispositivo scelto.' : `Collegamento non riuscito: ${e.message}. Chiudi l'app Merach e riprova.`);
+    log(`${e.name}: ${e.message}`);
+    if (e.name !== 'NotFoundError') device?.gatt.disconnect();
+  } finally { $('connetti').disabled = !!device?.gatt.connected; }
+}
+function scollegata() {
+  control = null; controlloOk = false; ultimo = 0;
+  $('resistenza').hidden = true; $('connetti').disabled = false; $('disconnetti').disabled = true;
+  dico('Bici scollegata. I dati registrati sono ancora qui: puoi scaricarli o ricollegarti.');
+}
+
+async function preparaResistenza(ftms) {
+  $('resistenza').hidden = true;
+  try {
+    const feat = await (await ftms.getCharacteristic(u16(0x2acc))).readValue();
+    log(`funzioni 0x2acc: ${hex(feat)}`);
+    if (!(feat.getUint32(4, true) & 4)) return log('Resistenza non regolabile via Bluetooth.');
+    const r = await (await ftms.getCharacteristic(u16(0x2ad6))).readValue();
+    log(`intervallo resistenza 0x2ad6: ${hex(r)}`);
+    const c = await ftms.getCharacteristic(u16(0x2ad9));
+    c.addEventListener('characteristicvaluechanged', e => {
+      const v = e.target.value;
+      if (v.getUint8(0) === 0x80 && inAttesa?.op === v.getUint8(1)) inAttesa.fine(v.getUint8(2));
+    });
+    await c.startNotifications();
+    control = c; controlloOk = false;
+    const s = $('resIn'); // valori grezzi, in decimi di livello
+    s.min = r.getInt16(0, true); s.max = r.getInt16(2, true); s.step = r.getUint16(4, true) || 1; s.value = s.min;
+    $('resMsg').textContent = ''; etichetta(); $('resistenza').hidden = false;
+  } catch (e) { log(`resistenza: ${e.message}`); }
+}
+const etichetta = () => { $('resVal').textContent = ($('resIn').value / 10).toLocaleString('it-IT'); };
+async function comando(bytes) {
+  const risposta = new Promise((ok, no) => {
+    const t = setTimeout(() => no(new Error('nessuna risposta dalla bici')), 4000);
+    inAttesa = { op: bytes[0], fine: x => { clearTimeout(t); x === 1 ? ok() : no(new Error(`comando rifiutato (codice ${x})`)); } };
+  });
+  risposta.catch(() => {});
+  try { await control.writeValueWithResponse(new Uint8Array(bytes)); await risposta; }
+  finally { inAttesa = null; }
+}
+async function impostaResistenza() {
+  const n = +$('resIn').value;
+  $('resSet').disabled = true;
+  try {
+    if (!controlloOk) { await comando([0x00]); controlloOk = true; }
+    // Lo standard usa un byte; oltre 255 serve il formato a due byte.
+    await comando($('resIn').max > 255 ? [0x04, n & 255, (n >> 8) & 255] : [0x04, n]);
+    $('resMsg').textContent = 'Resistenza impostata.';
+  } catch (e) { controlloOk = false; $('resMsg').textContent = `Non riuscito: ${e.message}.`; log(`resistenza: ${e.message}`); }
+  finally { $('resSet').disabled = false; }
+}
+
+// Un campione al secondo, solo se arrivano dati e si sta pedalando.
+setInterval(() => {
+  if (ultimo && Date.now() - ultimo > 5000) { stato = {}; ultimo = 0; mostra(); }
+  if (!ultimo || !(stato.cadenza > 0 || stato.velocita > 0 || stato.potenza > 0)) return;
+  campioni.push({ ora: new Date(), ...stato }); salvato = false; tempo();
+}, 1000);
+function tempo() {
+  const s = campioni.length;
+  $('v-tempo').textContent = s ? [s / 3600, s / 60 % 60, s % 60].map(x => String(Math.floor(x)).padStart(2, '0')).join(':') : '–';
+  $('csv').disabled = $('azzera').disabled = !s;
+}
+function scarica() {
+  const righe = [['ora', ...CAMPI.map(([k, , u]) => u ? `${k} (${u})` : k)].join(';')];
+  for (const c of campioni)
+    righe.push([c.ora.toLocaleString('sv-SE'), ...CAMPI.map(([k]) => c[k] == null ? '' : String(+c[k].toFixed(3)).replace('.', ','))].join(';'));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + righe.join('\r\n')], { type: 'text/csv' }));
+  a.download = `allenamento-${campioni[0].ora.toLocaleString('sv-SE').replace(/[: ]/g, '-')}.csv`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000); salvato = true;
+}
+$('connetti').onclick = connetti;
+$('disconnetti').onclick = () => device?.gatt.disconnect();
+$('csv').onclick = scarica;
+$('azzera').onclick = () => { if (salvato || confirm('Eliminare i dati non ancora scaricati?')) { campioni = []; salvato = true; tempo(); } };
+$('resIn').oninput = etichetta;
+$('resSet').onclick = impostaResistenza;
+$('copia').onclick = async () => { await navigator.clipboard.writeText($('log').textContent); $('copia').textContent = 'Copiato'; setTimeout(() => $('copia').textContent = 'Copia', 1500); };
+addEventListener('beforeunload', e => { if (!salvato) e.preventDefault(); });
+</script>
+</body>
+</html>
